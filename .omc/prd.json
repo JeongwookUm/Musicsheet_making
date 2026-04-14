@@ -1,0 +1,17 @@
+{
+  "project": "music-transcriber WAV audio playback fix",
+  "stories": [
+    {
+      "id": "US-001",
+      "title": "Separated WAV files are accessible via URL",
+      "acceptanceCriteria": [
+        "separator.py moves each stem WAV to {output_dir}/{name}.wav (flat path, no song-title subdir)",
+        "main.py audio URL is /files/{job_id}/separated/{name}.wav (no Korean/special chars in path)",
+        "New jobs produce WAV files at the flat path",
+        "FastAPI StaticFiles can serve the WAV files without 404"
+      ],
+      "passes": true,
+      "evidence": "separator.py: shutil.move to out_dir/{name}.wav confirmed. main.py: URL simplified to /files/{job_id}/separated/{name}.wav. Container verification passed. Root cause: Demucs song-title subdirectory contained Korean/Unicode chars (⧸, ｜, 자이언티 etc.) that broke static file URL routing."
+    }
+  ]
+}

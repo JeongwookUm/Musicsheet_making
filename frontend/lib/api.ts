@@ -1,4 +1,4 @@
-const API = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'
+const API = ''  // Next.js rewrites proxy all /api, /wav, /files to backend
 
 export interface Stem {
   audio: string | null

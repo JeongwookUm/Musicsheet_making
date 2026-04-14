@@ -1,161 +1,563 @@
 'use client'
 
-import { useRef, useState, useCallback } from 'react'
+import { useRef, useState, useCallback, useEffect } from 'react'
 import { Stem, assetUrl } from '@/lib/api'
 
-const STEM_LABELS: Record<string, string> = {
-  vocals: '보컬',
-  drums: '드럼',
-  bass: '베이스',
-  guitar: '기타',
-  piano: '피아노',
-  other: '기타 악기',
+// ── Config ────────────────────────────────────────────────────────────────────
+const STEM_CONFIG: Record<string, { label: string; icon: string; color: string }> = {
+  vocals: { label: 'Vocal',  icon: '🎤', color: '#3b82f6' },
+  bass:   { label: 'Bass',   icon: '🎸', color: '#8b5cf6' },
+  drums:  { label: 'Drum',   icon: '🥁', color: '#ec4899' },
+  guitar: { label: 'Guitar', icon: '🎸', color: '#f59e0b' },
+  piano:  { label: 'Piano',  icon: '🎹', color: '#10b981' },
+  other:  { label: 'Other',  icon: '🎵', color: '#6366f1' },
+}
+const PLAYBACK_RATES = [0.5, 0.75, 1, 1.25, 1.5, 2]
+const WF_SAMPLES = 1500
+const TRACK_H = 80
+const LEFT_W = 260
+const CANVAS_W = 1400
+
+// ── Helpers ───────────────────────────────────────────────────────────────────
+function fmt(sec: number) {
+  const m  = Math.floor(sec / 60)
+  const s  = Math.floor(sec % 60)
+  const ms = Math.floor((sec % 1) * 10)
+  return `${String(m).padStart(2,'0')}:${String(s).padStart(2,'0')}.${ms}`
 }
 
+async function blobDownload(url: string, filename: string) {
+  const blob = await fetch(url).then(r => r.blob())
+  const obj  = URL.createObjectURL(blob)
+  Object.assign(document.createElement('a'), { href: obj, download: filename }).click()
+  URL.revokeObjectURL(obj)
+}
+
+/** Load waveform for one stem using AudioContext.decodeAudioData */
+async function loadPeaks(url: string): Promise<Float32Array> {
+  const buf = await fetch(url).then(r => r.arrayBuffer())
+  const ac  = new AudioContext()
+  try {
+    const decoded = await ac.decodeAudioData(buf)
+    const ch    = decoded.getChannelData(0)
+    const block = Math.floor(ch.length / WF_SAMPLES)
+    const peaks = new Float32Array(WF_SAMPLES)
+    for (let i = 0; i < WF_SAMPLES; i++) {
+      let max = 0
+      for (let j = 0; j < block; j++) {
+        const v = Math.abs(ch[i * block + j])
+        if (v > max) max = v
+      }
+      peaks[i] = max
+    }
+    return peaks
+  } finally {
+    ac.close()
+  }
+}
+
+// ── Props ─────────────────────────────────────────────────────────────────────
 interface Props {
-  stems: Record<string, Stem>
+  stems:     Record<string, Stem>
   stemOrder: string[]
 }
 
-async function downloadWav(url: string, name: string) {
-  const res = await fetch(url)
-  const blob = await res.blob()
-  const objUrl = URL.createObjectURL(blob)
-  const a = document.createElement('a')
-  a.href = objUrl
-  a.download = `${name}.wav`
-  a.click()
-  URL.revokeObjectURL(objUrl)
-}
-
+// ── Component ─────────────────────────────────────────────────────────────────
 export default function MultiTrackPlayer({ stems, stemOrder }: Props) {
-  const audioRefs = useRef<Record<string, HTMLAudioElement | null>>({})
-  const [playing, setPlaying] = useState<Record<string, boolean>>({})
-  const [volumes, setVolumes] = useState<Record<string, number>>(
-    () => Object.fromEntries(stemOrder.map((k) => [k, 1]))
+  const validStems = stemOrder.filter(k => k in stems && stems[k].audio)
+
+  // DOM refs
+  const audioRefs  = useRef<Record<string, HTMLAudioElement | null>>({})
+  const canvasRefs = useRef<Record<string, HTMLCanvasElement | null>>({})
+  const peaksRef   = useRef<Record<string, Float32Array>>({})
+  const rafRef     = useRef<number>()
+  const scrollRef  = useRef<HTMLDivElement>(null)
+
+  // State
+  const [isPlaying,   setIsPlaying]   = useState(false)
+  const [curTime,     setCurTime]     = useState(0)
+  const [duration,    setDuration]    = useState(0)
+  const [volumes,     setVolumes]     = useState<Record<string,number>>(
+    () => Object.fromEntries(validStems.map(k => [k, 0.5]))
   )
-  const [allPlaying, setAllPlaying] = useState(false)
-  const [downloading, setDownloading] = useState<Record<string, boolean>>({})
+  const [muted,       setMuted]       = useState<Record<string,boolean>>({})
+  const [soloed,      setSoloed]      = useState<Record<string,boolean>>({})
+  const [rateIdx,     setRateIdx]     = useState(2)
+  const [wfReady,     setWfReady]     = useState<Record<string,boolean>>({})
+  const [downloading, setDownloading] = useState<Record<string,boolean>>({})
+  const [autoScroll,  setAutoScroll]  = useState(true)
 
-  const validStems = stemOrder.filter((k) => k in stems && stems[k].audio)
+  const playbackRate = PLAYBACK_RATES[rateIdx]
+  const anySoloed    = validStems.some(k => soloed[k])
+  const isEffMuted   = (name: string) => muted[name] || (anySoloed && !soloed[name])
 
-  const playAll = useCallback(() => {
-    validStems.forEach((k) => {
-      const audio = audioRefs.current[k]
-      if (audio) {
-        audio.currentTime = 0
-        audio.play()
+  // ── Load waveforms sequentially (one at a time to avoid browser overload) ──
+  useEffect(() => {
+    let cancelled = false
+    ;(async () => {
+      for (const name of validStems) {
+        if (cancelled) break
+        try {
+          const url   = assetUrl(stems[name].audio!)
+          const peaks = await loadPeaks(url)
+          if (!cancelled) {
+            peaksRef.current[name] = peaks
+            setWfReady(r => ({ ...r, [name]: true }))
+          }
+        } catch (e) {
+          console.warn(`waveform ${name}:`, e)
+          if (!cancelled) setWfReady(r => ({ ...r, [name]: true }))
+        }
       }
+    })()
+    return () => { cancelled = true }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  // ── Draw one canvas ────────────────────────────────────────────────────────
+  const drawCanvas = useCallback((name: string, time: number, dur: number) => {
+    const canvas = canvasRefs.current[name]
+    if (!canvas) return
+    const ctx = canvas.getContext('2d')
+    if (!ctx) return
+    const W = canvas.width, H = canvas.height, mid = H / 2
+    const cfg = STEM_CONFIG[name] ?? { color: '#3b82f6' }
+    ctx.clearRect(0, 0, W, H)
+
+    const peaks = peaksRef.current[name]
+    if (peaks) {
+      const playedX = dur > 0 ? (time / dur) * W : 0
+      const bw = W / peaks.length
+      for (let i = 0; i < peaks.length; i++) {
+        const x = i * bw
+        const h = peaks[i] * mid * 0.9
+        ctx.fillStyle = x < playedX ? cfg.color : cfg.color + '44'
+        ctx.fillRect(x, mid - h, Math.max(1, bw), h * 2)
+      }
+    }
+
+    // Playhead
+    if (dur > 0) {
+      const px = (time / dur) * W
+      ctx.fillStyle = 'rgba(255,255,255,0.9)'
+      ctx.fillRect(px - 1, 0, 2, H)
+    }
+  }, [])
+
+  // ── Animation loop ─────────────────────────────────────────────────────────
+  const animate = useCallback(() => {
+    const leader = audioRefs.current[validStems[0]]
+    const t = leader?.currentTime ?? 0
+    const d = leader?.duration   ?? duration
+    setCurTime(t)
+    validStems.forEach(name => drawCanvas(name, t, d))
+    if (autoScroll && scrollRef.current && d > 0) {
+      const el = scrollRef.current
+      el.scrollLeft = (t / d) * (el.scrollWidth - el.clientWidth)
+    }
+    rafRef.current = requestAnimationFrame(animate)
+  }, [validStems, duration, autoScroll, drawCanvas])
+
+  useEffect(() => {
+    if (isPlaying) {
+      rafRef.current = requestAnimationFrame(animate)
+    } else {
+      if (rafRef.current) cancelAnimationFrame(rafRef.current)
+    }
+    return () => { if (rafRef.current) cancelAnimationFrame(rafRef.current) }
+  }, [isPlaying, animate])
+
+  // Redraw when waveform data arrives or duration changes
+  useEffect(() => {
+    validStems.forEach(n => drawCanvas(n, curTime, duration))
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [wfReady, duration])
+
+  // ── Sync volume/mute ────────────────────────────────────────────────────────
+  useEffect(() => {
+    validStems.forEach(name => {
+      const a = audioRefs.current[name]
+      if (a) a.volume = isEffMuted(name) ? 0 : (volumes[name] ?? 0.5)
     })
-    setPlaying(Object.fromEntries(validStems.map((k) => [k, true])))
-    setAllPlaying(true)
-  }, [validStems])
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [volumes, muted, soloed])
+
+  // ── Seek helper (shared by canvas click and timeline click) ────────────────
+  const seekTo = useCallback((time: number) => {
+    validStems.forEach(k => {
+      const a = audioRefs.current[k]
+      if (a) a.currentTime = Math.max(0, Math.min(a.duration || 0, time))
+    })
+    setCurTime(time)
+    validStems.forEach(n => drawCanvas(n, time, duration))
+  }, [validStems, duration, drawCanvas])
+
+  // ── Transport ───────────────────────────────────────────────────────────────
+  const playAll = useCallback(() => {
+    const promises = validStems.map(k => {
+      const a = audioRefs.current[k]
+      if (!a) return Promise.resolve()
+      a.playbackRate = playbackRate
+      a.volume = isEffMuted(k) ? 0 : (volumes[k] ?? 0.5)
+      return a.play().catch(e => console.warn(`play ${k}:`, e))
+    })
+    Promise.allSettled(promises).then(() => setIsPlaying(true))
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [validStems, playbackRate, volumes, muted, soloed])
 
   const pauseAll = useCallback(() => {
-    validStems.forEach((k) => audioRefs.current[k]?.pause())
-    setPlaying(Object.fromEntries(validStems.map((k) => [k, false])))
-    setAllPlaying(false)
+    validStems.forEach(k => audioRefs.current[k]?.pause())
+    setIsPlaying(false)
   }, [validStems])
 
-  const toggleStem = (name: string) => {
-    const audio = audioRefs.current[name]
-    if (!audio) return
-    if (playing[name]) {
-      audio.pause()
-      setPlaying((p) => ({ ...p, [name]: false }))
-    } else {
-      audio.play()
-      setPlaying((p) => ({ ...p, [name]: true }))
-    }
+  const stopAll = useCallback(() => {
+    validStems.forEach(k => {
+      const a = audioRefs.current[k]
+      if (a) { a.pause(); a.currentTime = 0 }
+    })
+    setIsPlaying(false)
+    setCurTime(0)
+    validStems.forEach(n => drawCanvas(n, 0, duration))
+  }, [validStems, duration, drawCanvas])
+
+  const skipSec = useCallback((s: number) => {
+    const leader = audioRefs.current[validStems[0]]
+    if (leader) seekTo(leader.currentTime + s)
+  }, [validStems, seekTo])
+
+  const changeRate = (idx: number) => {
+    setRateIdx(idx)
+    const rate = PLAYBACK_RATES[idx]
+    validStems.forEach(k => { const a = audioRefs.current[k]; if (a) a.playbackRate = rate })
   }
 
-  const setVolume = (name: string, vol: number) => {
-    const audio = audioRefs.current[name]
-    if (audio) audio.volume = vol
-    setVolumes((v) => ({ ...v, [name]: vol }))
+  const changeVolume = (name: string, v: number) => {
+    setVolumes(prev => ({ ...prev, [name]: v }))
+    const a = audioRefs.current[name]
+    if (a && !isEffMuted(name)) a.volume = v
   }
 
-  const handleDownload = async (name: string, url: string) => {
-    setDownloading((d) => ({ ...d, [name]: true }))
-    try {
-      await downloadWav(url, name)
-    } finally {
-      setDownloading((d) => ({ ...d, [name]: false }))
-    }
+  const handleDownload = async (name: string) => {
+    setDownloading(d => ({ ...d, [name]: true }))
+    try { await blobDownload(assetUrl(stems[name].audio!), `${name}.wav`) }
+    finally { setDownloading(d => ({ ...d, [name]: false })) }
   }
 
+  // Canvas click → seek
+  const handleCanvasClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    const canvas = e.currentTarget
+    const { left, width } = canvas.getBoundingClientRect()
+    seekTo(((e.clientX - left) / width) * duration)
+  }
+
+  // Timeline click → seek
+  const handleTimelineClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!duration) return
+    const { left, width } = e.currentTarget.getBoundingClientRect()
+    seekTo(((e.clientX - left) / width) * duration)
+  }
+
+  // ── Render ──────────────────────────────────────────────────────────────────
   return (
-    <div className="bg-gray-900 border border-gray-800 rounded-xl p-6">
-      {/* Hidden audio elements for all stems */}
-      {validStems.map((name) => (
+    <div style={{ background: '#0d1117', borderRadius: 12, overflow: 'hidden', border: '1px solid #1f2937', fontFamily: 'sans-serif' }}>
+
+      {/* Hidden audio elements */}
+      {validStems.map(name => (
         <audio
           key={name}
-          ref={(el) => { audioRefs.current[name] = el }}
+          ref={el => { audioRefs.current[name] = el }}
           src={assetUrl(stems[name].audio!)}
+          preload="metadata"
+          onLoadedMetadata={e => {
+            const d = (e.target as HTMLAudioElement).duration
+            setDuration(prev => prev || d)
+          }}
           onEnded={() => {
-            setPlaying((p) => ({ ...p, [name]: false }))
-            setAllPlaying(false)
+            const allDone = validStems.every(k => audioRefs.current[k]?.ended ?? false)
+            if (allDone) setIsPlaying(false)
           }}
         />
       ))}
 
-      {/* Play All */}
-      <div className="flex items-center gap-4 mb-5">
-        <button
-          onClick={allPlaying ? pauseAll : playAll}
-          className="flex items-center gap-2 bg-blue-600 hover:bg-blue-500 active:bg-blue-700 px-5 py-2.5 rounded-lg font-medium transition-colors"
-        >
-          {allPlaying ? '⏸ 전체 정지' : '▶ 전체 재생'}
-        </button>
-        <span className="text-gray-500 text-sm">모든 악기를 동시에 재생</span>
-      </div>
+      {/* ── Main: left panel + right waveform ───────────────────────────── */}
+      <div style={{ display: 'flex', height: validStems.length * TRACK_H + 40 }}>
 
-      {/* Per-stem controls */}
-      <div className="space-y-3">
-        {validStems.map((name) => (
-          <div key={name} className="flex items-center gap-3">
-            {/* Play/Pause */}
-            <button
-              onClick={() => toggleStem(name)}
-              className="w-8 h-8 flex items-center justify-center bg-gray-800 hover:bg-gray-700 rounded-lg transition-colors flex-shrink-0 text-sm"
-              title={playing[name] ? '정지' : '재생'}
-            >
-              {playing[name] ? '⏸' : '▶'}
-            </button>
-
-            {/* Stem label */}
-            <span className="w-20 text-sm text-gray-300 flex-shrink-0">
-              {STEM_LABELS[name] ?? name}
-            </span>
-
-            {/* Volume slider */}
-            <input
-              type="range"
-              min={0}
-              max={1}
-              step={0.01}
-              value={volumes[name] ?? 1}
-              onChange={(e) => setVolume(name, Number(e.target.value))}
-              className="flex-1 h-1 accent-blue-500 cursor-pointer"
-              title="음량"
-            />
-
-            {/* Volume % */}
-            <span className="text-xs text-gray-500 w-8 text-right flex-shrink-0">
-              {Math.round((volumes[name] ?? 1) * 100)}%
-            </span>
-
-            {/* WAV download */}
-            <button
-              onClick={() => handleDownload(name, assetUrl(stems[name].audio!))}
-              disabled={downloading[name]}
-              className="text-xs bg-gray-800 hover:bg-gray-700 disabled:opacity-50 px-3 py-1.5 rounded-lg transition-colors flex-shrink-0"
-            >
-              {downloading[name] ? '...' : 'WAV'}
-            </button>
+        {/* Left: controls */}
+        <div style={{ width: LEFT_W, flexShrink: 0, borderRight: '1px solid #1f2937' }}>
+          {/* Header: shows current time */}
+          <div style={{ height: 40, background: '#111827', borderBottom: '1px solid #1f2937', display: 'flex', alignItems: 'center', paddingLeft: 12 }}>
+            <span style={{ fontSize: 12, color: '#6b7280', fontVariantNumeric: 'tabular-nums' }}>{fmt(curTime)}</span>
           </div>
-        ))}
+
+          {validStems.map(name => {
+            const cfg      = STEM_CONFIG[name] ?? { label: name, icon: '🎵', color: '#3b82f6' }
+            const effMuted = isEffMuted(name)
+            return (
+              <div key={name} style={{
+                height: TRACK_H, display: 'flex', alignItems: 'center',
+                borderLeft: `3px solid ${cfg.color}`,
+                borderBottom: '1px solid #1f2937',
+                background: '#111827',
+              }}>
+                <div style={{ flex: 1, padding: '8px 10px' }}>
+                  {/* Name row */}
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <span style={{ fontSize: 14 }}>{cfg.icon}</span>
+                      <span style={{ fontSize: 13, fontWeight: 500, color: effMuted ? '#4b5563' : '#e5e7eb' }}>
+                        {cfg.label}
+                      </span>
+                    </div>
+                    <div style={{ display: 'flex', gap: 4 }}>
+                      {/* Solo */}
+                      <Btn
+                        active={soloed[name]}
+                        activeColor="#eab308" activeText="#000"
+                        onClick={() => setSoloed(s => ({ ...s, [name]: !s[name] }))}
+                      >S</Btn>
+                      {/* Mute */}
+                      <Btn
+                        active={muted[name]}
+                        activeColor="#f97316" activeText="#fff"
+                        onClick={() => setMuted(m => ({ ...m, [name]: !m[name] }))}
+                      >M</Btn>
+                      {/* Download */}
+                      <Btn
+                        active={false} activeColor="" activeText=""
+                        onClick={() => handleDownload(name)}
+                        disabled={downloading[name]}
+                        title="WAV 다운로드"
+                      >↓</Btn>
+                    </div>
+                  </div>
+                  {/* Volume row */}
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <input
+                      type="range" min={0} max={1} step={0.01}
+                      value={volumes[name] ?? 0.5}
+                      onChange={e => changeVolume(name, Number(e.target.value))}
+                      style={{ flex: 1, height: 2, accentColor: cfg.color, cursor: 'pointer' }}
+                    />
+                    <span style={{ fontSize: 11, color: '#6b7280', width: 26, textAlign: 'right' }}>
+                      {Math.round((volumes[name] ?? 0.5) * 100)}
+                    </span>
+                  </div>
+                </div>
+              </div>
+            )
+          })}
+        </div>
+
+        {/* Right: scrollable waveform area */}
+        <div ref={scrollRef} style={{ flex: 1, overflowX: 'auto', overflowY: 'hidden' }}>
+          {/* Timeline ruler — clickable for seeking */}
+          <div
+            onClick={handleTimelineClick}
+            style={{
+              height: 40, width: CANVAS_W, position: 'relative',
+              background: '#111827', borderBottom: '1px solid #1f2937',
+              cursor: duration > 0 ? 'pointer' : 'default',
+              userSelect: 'none',
+            }}
+          >
+            <TimelineRuler duration={duration} width={CANVAS_W} curTime={curTime} />
+          </div>
+
+          {/* Waveform tracks */}
+          {validStems.map(name => {
+            const cfg = STEM_CONFIG[name] ?? { color: '#3b82f6' }
+            return (
+              <div key={name} style={{
+                height: TRACK_H, width: CANVAS_W, position: 'relative',
+                background: '#0d1117', borderBottom: '1px solid #1f2937',
+              }}>
+                <canvas
+                  ref={el => { canvasRefs.current[name] = el }}
+                  width={CANVAS_W} height={TRACK_H}
+                  style={{ display: 'block', width: '100%', height: '100%', cursor: 'pointer' }}
+                  onClick={handleCanvasClick}
+                />
+                {!wfReady[name] && (
+                  <div style={{
+                    position: 'absolute', inset: 0, display: 'flex', alignItems: 'center', justifyContent: 'center',
+                    pointerEvents: 'none',
+                  }}>
+                    <div style={{ display: 'flex', gap: 3 }}>
+                      {[0,1,2,3,4].map(i => (
+                        <div key={i} style={{
+                          width: 3, background: cfg.color + '60', borderRadius: 2,
+                          animation: `wfpulse 1s ${i * 0.15}s ease-in-out infinite alternate`,
+                          height: 16 + Math.random() * 20,
+                        }} />
+                      ))}
+                    </div>
+                  </div>
+                )}
+                {isEffMuted(name) && (
+                  <div style={{
+                    position: 'absolute', inset: 0, background: 'rgba(0,0,0,0.5)',
+                    display: 'flex', alignItems: 'center', justifyContent: 'center',
+                    pointerEvents: 'none',
+                  }}>
+                    <span style={{ fontSize: 11, color: '#6b7280' }}>음소거</span>
+                  </div>
+                )}
+              </div>
+            )
+          })}
+        </div>
       </div>
+
+      {/* ── Transport bar ────────────────────────────────────────────────────── */}
+      <div style={{
+        height: 64, background: '#111827', borderTop: '1px solid #1f2937',
+        display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '0 20px',
+      }}>
+        {/* Speed */}
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <span style={{ fontSize: 12, color: '#6b7280' }}>재생속도</span>
+          <input
+            type="range" min={0} max={PLAYBACK_RATES.length - 1} step={1}
+            value={rateIdx}
+            onChange={e => changeRate(Number(e.target.value))}
+            style={{ width: 72, accentColor: '#3b82f6', cursor: 'pointer' }}
+          />
+          <span style={{ fontSize: 12, color: '#60a5fa', width: 30 }}>{playbackRate}x</span>
+        </div>
+
+        {/* Transport buttons */}
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+          <CircleBtn onClick={() => skipSec(-10)} title="-10초" size={36}>
+            <span style={{ fontSize: 11 }}>⏪10</span>
+          </CircleBtn>
+
+          {/* Play / Pause (primary) */}
+          <button
+            onClick={isPlaying ? pauseAll : playAll}
+            style={{
+              width: 48, height: 48, borderRadius: '50%', border: 'none', cursor: 'pointer',
+              background: '#3b82f6', color: '#fff', fontSize: 22,
+              display: 'flex', alignItems: 'center', justifyContent: 'center',
+              boxShadow: '0 0 0 3px rgba(59,130,246,0.3)',
+              transition: 'transform 0.1s',
+            }}
+            onMouseDown={e => (e.currentTarget.style.transform = 'scale(0.95)')}
+            onMouseUp={e => (e.currentTarget.style.transform = 'scale(1)')}
+          >
+            {isPlaying ? '⏸' : '▶'}
+          </button>
+
+          <CircleBtn onClick={stopAll} title="처음으로" size={36}>⏹</CircleBtn>
+
+          <CircleBtn onClick={() => skipSec(10)} title="+10초" size={36}>
+            <span style={{ fontSize: 11 }}>10⏩</span>
+          </CircleBtn>
+        </div>
+
+        {/* Auto scroll */}
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <span style={{ fontSize: 12, color: '#6b7280' }}>오토 스크롤</span>
+          <button
+            onClick={() => setAutoScroll(v => !v)}
+            style={{
+              width: 40, height: 20, borderRadius: 10, border: 'none', cursor: 'pointer',
+              background: autoScroll ? '#3b82f6' : '#374151', position: 'relative', transition: 'background 0.2s',
+            }}
+          >
+            <div style={{
+              width: 16, height: 16, borderRadius: '50%', background: '#fff',
+              position: 'absolute', top: 2, left: autoScroll ? 22 : 2, transition: 'left 0.2s',
+            }} />
+          </button>
+        </div>
+      </div>
+
+      <style>{`
+        @keyframes wfpulse {
+          from { opacity: 0.3; transform: scaleY(0.6); }
+          to   { opacity: 0.8; transform: scaleY(1.2); }
+        }
+      `}</style>
     </div>
+  )
+}
+
+// ── Timeline ruler ─────────────────────────────────────────────────────────────
+function TimelineRuler({ duration, width, curTime }: { duration: number; width: number; curTime: number }) {
+  const step  = duration < 30 ? 2 : duration < 120 ? 5 : duration < 300 ? 10 : 30
+  const marks: number[] = []
+  for (let t = 0; t <= duration; t += step) marks.push(t)
+
+  return (
+    <>
+      {marks.map(t => {
+        const left = duration > 0 ? `${(t / duration) * 100}%` : '0%'
+        return (
+          <div key={t} style={{ position: 'absolute', left, top: 0, display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
+            <div style={{ width: 1, height: 6, background: '#374151', marginTop: 0 }} />
+            <span style={{ fontSize: 10, color: '#6b7280', whiteSpace: 'nowrap', marginTop: 2 }}>
+              {`${Math.floor(t/60)}:${String(t%60).padStart(2,'0')}`}
+            </span>
+          </div>
+        )
+      })}
+      {/* Current time tooltip */}
+      {duration > 0 && (
+        <div style={{
+          position: 'absolute', bottom: 4,
+          left: `${(curTime / duration) * 100}%`,
+          transform: 'translateX(-50%)',
+          fontSize: 11, color: '#93c5fd',
+          pointerEvents: 'none', fontVariantNumeric: 'tabular-nums',
+        }}>
+          {fmt(curTime)}
+        </div>
+      )}
+      {/* Playhead line */}
+      {duration > 0 && (
+        <div style={{
+          position: 'absolute', top: 0, bottom: 0, width: 2, background: '#93c5fd',
+          left: `${(curTime / duration) * 100}%`,
+          pointerEvents: 'none',
+        }} />
+      )}
+    </>
+  )
+}
+
+// ── Small icon button ──────────────────────────────────────────────────────────
+function Btn({ active, activeColor, activeText, onClick, disabled, title, children }: {
+  active: boolean; activeColor: string; activeText: string;
+  onClick: () => void; disabled?: boolean; title?: string; children: React.ReactNode
+}) {
+  return (
+    <button
+      onClick={onClick} disabled={disabled} title={title}
+      style={{
+        width: 22, height: 22, borderRadius: 4, border: 'none', cursor: disabled ? 'not-allowed' : 'pointer',
+        fontSize: 11, fontWeight: 700,
+        background: active ? activeColor : '#374151',
+        color: active ? activeText : '#9ca3af',
+        opacity: disabled ? 0.4 : 1,
+        transition: 'all 0.15s',
+      }}
+    >{children}</button>
+  )
+}
+
+function CircleBtn({ onClick, title, size, children }: {
+  onClick: () => void; title?: string; size: number; children: React.ReactNode
+}) {
+  return (
+    <button
+      onClick={onClick} title={title}
+      style={{
+        width: size, height: size, borderRadius: '50%', border: '1px solid #374151',
+        background: 'transparent', color: '#9ca3af', cursor: 'pointer',
+        display: 'flex', alignItems: 'center', justifyContent: 'center', transition: 'all 0.15s',
+      }}
+      onMouseEnter={e => (e.currentTarget.style.background = '#1f2937')}
+      onMouseLeave={e => (e.currentTarget.style.background = 'transparent')}
+    >{children}</button>
   )
 }

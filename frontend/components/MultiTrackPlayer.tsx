@@ -33,12 +33,16 @@ async function blobDownload(url: string, filename: string) {
   URL.revokeObjectURL(obj)
 }
 
-/** Load waveform for one stem using AudioContext.decodeAudioData */
-async function loadPeaks(url: string): Promise<Float32Array> {
-  const buf = await fetch(url).then(r => r.arrayBuffer())
-  const ac  = new AudioContext()
+/** Load waveform peaks AND create a Blob URL from the same fetch.
+ *  The Blob URL is used as the <audio> src so playback never makes
+ *  additional network requests, eliminating the HTTP/1.1 6-connection limit. */
+async function loadPeaksAndBlob(url: string): Promise<{ peaks: Float32Array; blobUrl: string }> {
+  const arrayBuf = await fetch(url).then(r => r.arrayBuffer())
+  // Create Blob before decodeAudioData — decodeAudioData detaches the buffer
+  const blobUrl = URL.createObjectURL(new Blob([arrayBuf], { type: 'audio/wav' }))
+  const ac = new AudioContext()
   try {
-    const decoded = await ac.decodeAudioData(buf)
+    const decoded = await ac.decodeAudioData(arrayBuf.slice(0))
     const ch    = decoded.getChannelData(0)
     const block = Math.floor(ch.length / WF_SAMPLES)
     const peaks = new Float32Array(WF_SAMPLES)
@@ -50,7 +54,7 @@ async function loadPeaks(url: string): Promise<Float32Array> {
       }
       peaks[i] = max
     }
-    return peaks
+    return { peaks, blobUrl }
   } finally {
     ac.close()
   }
@@ -73,6 +77,16 @@ export default function MultiTrackPlayer({ stems, stemOrder }: Props) {
   const rafRef     = useRef<number>()
   const scrollRef  = useRef<HTMLDivElement>(null)
 
+  // Stable refs for animate loop — updated every render so animate never needs deps on them
+  const validStemsRef  = useRef<string[]>(validStems)
+  const durationRef    = useRef<number>(0)
+  const autoScrollRef  = useRef<boolean>(true)
+  validStemsRef.current = validStems
+
+  // Blob URLs created from waveform fetch — used as <audio> src to avoid network connections
+  const blobUrlsCleanupRef = useRef<Record<string, string>>({})
+  const [blobUrls, setBlobUrls] = useState<Record<string, string>>({})
+
   // State
   const [isPlaying,   setIsPlaying]   = useState(false)
   const [curTime,     setCurTime]     = useState(0)
@@ -87,22 +101,30 @@ export default function MultiTrackPlayer({ stems, stemOrder }: Props) {
   const [downloading, setDownloading] = useState<Record<string,boolean>>({})
   const [autoScroll,  setAutoScroll]  = useState(true)
 
+  // Keep stable refs in sync with latest state every render
+  durationRef.current   = duration
+  autoScrollRef.current = autoScroll
+
   const playbackRate = PLAYBACK_RATES[rateIdx]
   const anySoloed    = validStems.some(k => soloed[k])
   const isEffMuted   = (name: string) => muted[name] || (anySoloed && !soloed[name])
 
-  // ── Load waveforms sequentially (one at a time to avoid browser overload) ──
+  // ── Load waveforms sequentially + create Blob URLs for network-free playback ──
   useEffect(() => {
     let cancelled = false
     ;(async () => {
       for (const name of validStems) {
         if (cancelled) break
         try {
-          const url   = assetUrl(stems[name].audio!)
-          const peaks = await loadPeaks(url)
+          const url = assetUrl(stems[name].audio!)
+          const { peaks, blobUrl } = await loadPeaksAndBlob(url)
           if (!cancelled) {
             peaksRef.current[name] = peaks
+            blobUrlsCleanupRef.current[name] = blobUrl
+            setBlobUrls(prev => ({ ...prev, [name]: blobUrl }))
             setWfReady(r => ({ ...r, [name]: true }))
+          } else {
+            URL.revokeObjectURL(blobUrl)
           }
         } catch (e) {
           console.warn(`waveform ${name}:`, e)
@@ -110,7 +132,10 @@ export default function MultiTrackPlayer({ stems, stemOrder }: Props) {
         }
       }
     })()
-    return () => { cancelled = true }
+    return () => {
+      cancelled = true
+      Object.values(blobUrlsCleanupRef.current).forEach(u => URL.revokeObjectURL(u))
+    }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
@@ -145,18 +170,22 @@ export default function MultiTrackPlayer({ stems, stemOrder }: Props) {
   }, [])
 
   // ── Animation loop ─────────────────────────────────────────────────────────
+  // Uses refs instead of closure captures so the callback reference stays stable.
+  // A stable animate means the useEffect below never cancels/restarts the RAF
+  // on every setCurTime re-render, which was causing the playhead to freeze.
   const animate = useCallback(() => {
-    const leader = audioRefs.current[validStems[0]]
+    const vs     = validStemsRef.current
+    const leader = audioRefs.current[vs[0]]
     const t = leader?.currentTime ?? 0
-    const d = leader?.duration   ?? duration
+    const d = leader?.duration    ?? durationRef.current
     setCurTime(t)
-    validStems.forEach(name => drawCanvas(name, t, d))
-    if (autoScroll && scrollRef.current && d > 0) {
+    vs.forEach(name => drawCanvas(name, t, d))
+    if (autoScrollRef.current && scrollRef.current && d > 0) {
       const el = scrollRef.current
       el.scrollLeft = (t / d) * (el.scrollWidth - el.clientWidth)
     }
     rafRef.current = requestAnimationFrame(animate)
-  }, [validStems, duration, autoScroll, drawCanvas])
+  }, [drawCanvas])
 
   useEffect(() => {
     if (isPlaying) {
@@ -266,11 +295,20 @@ export default function MultiTrackPlayer({ stems, stemOrder }: Props) {
         <audio
           key={name}
           ref={el => { audioRefs.current[name] = el }}
-          src={assetUrl(stems[name].audio!)}
-          preload="metadata"
+          src={blobUrls[name] ?? assetUrl(stems[name].audio!)}
+          preload={blobUrls[name] ? 'auto' : 'metadata'}
           onLoadedMetadata={e => {
             const d = (e.target as HTMLAudioElement).duration
             setDuration(prev => prev || d)
+          }}
+          onPlay={e => {
+            // If this track starts late (was pending), sync it to the leader's position
+            const a = e.target as HTMLAudioElement
+            const vs = validStemsRef.current
+            const leader = audioRefs.current[vs[0]]
+            if (leader && leader !== a && !leader.paused) {
+              a.currentTime = leader.currentTime
+            }
           }}
           onEnded={() => {
             const allDone = validStems.every(k => audioRefs.current[k]?.ended ?? false)

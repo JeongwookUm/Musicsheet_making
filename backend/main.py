@@ -8,6 +8,7 @@ import json
 import shutil
 import subprocess
 from typing import Optional
+import aiofiles
 
 from services import separator, transcriber, notation
 
@@ -181,7 +182,9 @@ async def get_job(job_id: str):
 
 @app.get("/wav/{job_id}/{name}")
 async def stream_wav(job_id: str, name: str, request: Request):
-    """Stream WAV with Range request support (required for browser <audio> elements)."""
+    """Stream WAV with Range request support (required for browser <audio> elements).
+    Uses async file I/O so concurrent stem requests don't block the event loop.
+    """
     wav_path = FILES_DIR / job_id / "separated" / f"{name}.wav"
     if not wav_path.exists():
         raise HTTPException(404, "Audio file not found")
@@ -198,12 +201,12 @@ async def stream_wav(job_id: str, name: str, request: Request):
         end = min(end, file_size - 1)
         chunk_size = end - start + 1
 
-        def iter_file():
-            with open(wav_path, "rb") as f:
-                f.seek(start)
+        async def iter_file():
+            async with aiofiles.open(wav_path, "rb") as f:
+                await f.seek(start)
                 remaining = chunk_size
                 while remaining > 0:
-                    data = f.read(min(65536, remaining))
+                    data = await f.read(min(65536, remaining))
                     if not data:
                         break
                     remaining -= len(data)
@@ -217,9 +220,9 @@ async def stream_wav(job_id: str, name: str, request: Request):
         return StreamingResponse(iter_file(), status_code=206,
                                  media_type="audio/wav", headers=headers)
 
-    def iter_full():
-        with open(wav_path, "rb") as f:
-            while chunk := f.read(65536):
+    async def iter_full():
+        async with aiofiles.open(wav_path, "rb") as f:
+            while chunk := await f.read(65536):
                 yield chunk
 
     headers = {

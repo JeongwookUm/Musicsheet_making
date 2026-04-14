@@ -11,6 +11,7 @@ RUN pip install --no-cache-dir \
     fastapi==0.111.0 \
     "uvicorn[standard]==0.29.0" \
     python-multipart==0.0.9 \
+    aiofiles==23.2.1 \
     demucs==4.0.1 \
     basic-pitch==0.4.0 \
     music21==9.1.0 \
